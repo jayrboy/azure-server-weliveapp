@@ -1,5 +1,6 @@
 import User from '../Models/User.js'
 import { nanoid } from 'nanoid'
+import mongoose from 'mongoose'
 
 export const checkUser = (req, res) => {
   // console.log('currentUser', req.user)
@@ -18,7 +19,7 @@ export const checkUser = (req, res) => {
 
 export const getAll = (req, res) => {
   User.find()
-    .select('-password')
+    .select('-password -userAccessToken -pages')
     .exec()
     .then((docs) => {
       //   console.log(docs)
@@ -31,7 +32,7 @@ export const getById = (req, res) => {
   // console.log(id)
 
   User.findById(id)
-    .select('-password')
+    .select('-password -userAccessToken -pages')
     .exec()
     .then((doc) => {
       //   console.log(docs)
@@ -40,16 +41,20 @@ export const getById = (req, res) => {
 }
 
 export const updateRole = async (req, res) => {
-  // console.log(req.body)
-  const newRole = req.body.data
-  await User.findByIdAndUpdate(newRole.id, newRole, { new: true })
-    .select('-password')
-    .exec()
-    .then((docs) => {
-      // console.log(docs)
-      res.json(docs)
-    })
-    .catch((err) => console.log(err))
+  const { id, role } = req.body?.data ?? {}
+  if (!mongoose.isObjectIdOrHexString(id) || !['admin', 'user'].includes(role)) {
+    return res.status(400).json({ message: 'A valid user ID and role are required.' })
+  }
+
+  try {
+    const user = await User.findByIdAndUpdate(id, { $set: { role } }, { returnDocument: 'after' })
+      .select('-password -userAccessToken -pages')
+      .exec()
+    if (!user) return res.status(404).json({ message: 'User not found.' })
+    res.json(user)
+  } catch {
+    res.status(500).json({ message: 'Unable to change the user role.' })
+  }
 }
 
 export const createBankAccount = (req, res) => {
@@ -71,8 +76,7 @@ export const createBankAccount = (req, res) => {
 
   User.findOneAndUpdate(
     { username: req.query.username },
-    { $push: { bank_account: data } },
-    { useFindAndModify: false }
+    { $push: { bank_account: data } }
   )
     .exec()
     .then(() => res.status(200).json(true))
@@ -86,9 +90,7 @@ export const updateBankAccount = (req, res) => {
     bank_account: req.body.bank_account,
   }
 
-  User.findOneAndUpdate({ username: req.query.username }, data, {
-    useFindAndModify: false,
-  })
+  User.findOneAndUpdate({ username: req.query.username }, data)
     .exec()
     .then(() => res.status(200).json(true))
 }

@@ -61,7 +61,7 @@ export const update = (req, res) => {
   // console.log(form)
 
   // อัปเดตข้อมูล DailyStock ตาม ID
-  DailyStock.findByIdAndUpdate(form._id, form, { useFindAndModify: false })
+  DailyStock.findByIdAndUpdate(form._id, form)
     .then((docs) => {
       console.log('daily stock updated')
       res.json(docs)

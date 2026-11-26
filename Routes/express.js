@@ -52,7 +52,7 @@ router.post('/ex/update', (req, res) => {
     date_start: new Date(Date.parse(form.date_start)) || new Date(),
   }
 
-  ExpressModel.findByIdAndUpdate(form._id, data, { useFindAndModify: false })
+  ExpressModel.findByIdAndUpdate(form._id, data)
     .exec()
     .then(() => {
       //หลังการอัปเดต ก็อ่านข้อมูลอีกครั้ง แล้วส่งไปแสดงผลที่ฝั่งโลคอลแทนข้อมูลเดิม
@@ -66,7 +66,7 @@ router.post('/ex/update', (req, res) => {
 router.post('/ex/delete', (req, res) => {
   let _id = req.body._id
 
-  ExpressModel.findOneAndDelete(_id, { useFindAndModify: false })
+  ExpressModel.findOneAndDelete(_id)
     .exec()
     .then(() => {
       ExpressModel.find()

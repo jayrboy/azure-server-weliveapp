@@ -4,6 +4,7 @@ let liveVideoSchema = new mongoose.Schema(
   {
     facebook_id: String,
     facebook_name: String,
+    facebookPageId: String,
     title: String,
     status: String,
     embed_html: String,

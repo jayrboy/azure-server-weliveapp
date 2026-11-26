@@ -1,5 +1,17 @@
 # Express.JS with ES Module
 
+## ตั้งค่า Facebook Messenger
+
+ผู้ดูแลระบบเปิด **การเชื่อมต่อ → ตั้งค่า Facebook** เพื่อเลือกเพจที่เชื่อมกับบัญชี หรือกรอก Page ID และ Page Access Token ระบบใช้เพจสำหรับแชทบอทได้ครั้งละหนึ่งเพจ
+
+บันทึกข้อความและสถานะเปิดหรือปิดบอทในส่วน **แชทบอท Messenger** ได้ก่อนเชื่อมเพจ ระบบจะใช้ค่าจาก MongoDB ในการส่งครั้งถัดไป ข้อความออเดอร์จากไลฟ์จะแสดงพร้อมยอดรวมและปุ่มเปิดออเดอร์
+
+ก่อนเปิดใช้งาน ให้ตั้ง `FACEBOOK_SETTINGS_ENCRYPTION_KEY` ฝั่ง backend เป็นกุญแจสุ่ม 32 ไบต์ที่เข้ารหัส Base64 ใช้กุญแจเดียวกันทุก instance ที่ใช้ฐานข้อมูลเดียวกันและเก็บไว้ในระบบจัดการ secrets ของ deployment กุญแจนี้ใช้ถอดรหัสโทเคนที่บันทึกแล้ว
+
+ก่อนบันทึกการเชื่อมต่อเพจครั้งแรก ระบบอ่าน `PAGE_ACCESS_TOKEN` และ `WEBHOOKS_VERIFY_TOKEN` จาก environment เพื่อให้การเชื่อมต่อเดิมทำงานต่อได้ หลังบันทึกการเชื่อมต่อ ระบบใช้โทเคนใน MongoDB ค่า `APP_ID`, `APP_SECRET`, `JWT_SECRET` และ `MONGODB_URL` จัดการผ่าน backend deployment
+
+ตั้ง callback ใน Meta เป็น `https://<backend>/webhooks/chatbot` และสมัครรับเหตุการณ์ `messages` และ `messaging_postbacks` สำหรับเพจที่เลือก ใช้ Page Access Token ที่มีสิทธิ์ `pages_messaging` และตั้ง Webhook Verify Token ให้ตรงกันทั้งสองฝั่ง
+
 https://www.npmjs.com/package/express
 
 ```sh
@@ -18,12 +30,12 @@ if setting to package.json: run scripts start to `npm start`
 {
   "main": "index.js",
   "engines": {
-    "node": "20.x"
+    "node": "26.x"
   },
   "type": "module",
   "scripts": {
     "start": "nodemon index.js",
-    "start:prod": "NODE_ENV=production node index.js"
+    "start:prod": "node --input-type=module -e \"process.env.NODE_ENV = 'production'; await import('./index.js')\""
   }
 }
 ```

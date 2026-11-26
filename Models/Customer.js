@@ -11,6 +11,7 @@ let customerSchema = new mongoose.Schema(
       default: [{ data: { url: 'no-profile.jpg' } }],
     },
     psidFb: String,
+    messengerPageId: String,
   },
   { timestamps: true }
 )

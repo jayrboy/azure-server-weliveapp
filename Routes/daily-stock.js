@@ -149,7 +149,7 @@ router.put('/daily/update', update)
 router.post('/daily/update/total', (req, res) => {
   const { id, total } = req.body
 
-  DailyStock.findByIdAndUpdate(id, { price_total: total }, { new: true })
+  DailyStock.findByIdAndUpdate(id, { price_total: total }, { returnDocument: 'after' })
     .then((docs) => {
       // console.log(docs)
       res.json(docs)
@@ -191,11 +191,7 @@ router.post('/daily/change-role', (req, res) => {
   const id = req.body.id
   const newStatus = req.body.status
 
-  DailyStock.findByIdAndUpdate(
-    id,
-    { status: newStatus },
-    { useFindAndModify: false }
-  )
+  DailyStock.findByIdAndUpdate(id, { status: newStatus })
     .exec()
     .then((docs) => {
       // console.log(docs)

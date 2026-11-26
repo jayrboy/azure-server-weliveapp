@@ -31,13 +31,7 @@ export const updateById = async (req, res) => {
     picture: form.picture,
   }
 
-  let updateCustomerExisting = await Customer.findByIdAndUpdate(
-    form._id,
-    data,
-    {
-      useFindAndModify: false,
-    }
-  ).exec()
+  let updateCustomerExisting = await Customer.findByIdAndUpdate(form._id, data).exec()
 
   if (!updateCustomerExisting) {
     res.status(404).json({ message: 'Customer not existing' })

@@ -76,7 +76,7 @@ export const update = (req, res) => {
     remarks: form.remarks || '-',
   }
 
-  Product.findByIdAndUpdate(form._id, data, { useFindAndModify: false })
+  Product.findByIdAndUpdate(form._id, data)
     .exec()
     .then(() => {
       //หลังการอัปเดต ก็อ่านข้อมูลอีกครั้ง แล้วส่งไปแสดงผลที่ฝั่งโลคอลแทนข้อมูลเดิม
@@ -100,7 +100,7 @@ export const remove = (req, res) => {
     isDelete: true,
   }
 
-  Product.findByIdAndUpdate(form._id, data, { useFindAndModify: false })
+  Product.findByIdAndUpdate(form._id, data)
     .exec()
     .then(() => {
       // เมื่อลบข้อมูลสำเร็จ ทำการค้นหาข้อมูลสินค้าทั้งหมดใหม่
@@ -231,9 +231,7 @@ export const addQuantity = (req, res) => {
       }
       // เพิ่มจำนวนสินค้าใหม่เข้าไป
 
-      Product.findByIdAndUpdate(form._id, data, {
-        useFindAndModify: false,
-      }).then(() =>
+      Product.findByIdAndUpdate(form._id, data).then(() =>
         Product.find()
           .exec()
           .then((docs) => res.status(200).json(docs))

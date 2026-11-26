@@ -1,17 +1,16 @@
 import axios from 'axios'
 import fs from 'fs'
+import { FACEBOOK_GRAPH_API } from '../services/fb.js'
 
 //TODO: Comments from Graph API
 
 let cfg = {
   liveVideoID: null,
-  accessToken:
-    process.env.ACCESS_TOKEN ||
-    'EAAQi1tOQCP4BOwbZCvW1ZBAOOgxunGq9KkdG6YHvA43xqCL0frZATO0gWznSHfkQnhFqpyLurZCfNBPQXGpCZBqI1MeGHIBbruL7L4mEUffQNhQze0rifPYkwfa2k1mZCuacVdQZBIn4qNuMDnZCoVGriuR8HoviK3TXO2rVSmHxdvJVxjPSOGl6vWOWoUZAkVI2VJon83r5TB8SjZAqpZCafIH10pbFbclDDbynOfjsfpoZAb7Tyr8lBSqSJu3c8dYOXwWuZAfvZAVgZDZD',
+  accessToken: process.env.ACCESS_TOKEN,
 }
 
 async function getLiveVideoID() {
-  const url = `https://graph.facebook.com/v19.0/me/live_videos`
+  const url = `${FACEBOOK_GRAPH_API}/me/live_videos`
   const params = {
     fields: 'status,permalink_url',
     access_token: cfg.accessToken,
@@ -31,7 +30,7 @@ async function getLiveVideoID() {
 // getLiveVideoID()
 
 async function getCommentAPI() {
-  let url = `https://graph.facebook.com/v19.0/${cfg.liveVideoID}/comments`
+  let url = `${FACEBOOK_GRAPH_API}/${cfg.liveVideoID}/comments`
   let params = {
     access_token: cfg.accessToken,
   }

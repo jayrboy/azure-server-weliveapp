@@ -1,91 +1,118 @@
 import 'dotenv/config'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 import express from 'express'
 import axios from 'axios'
 import Order from '../Models/Order.js'
 import Customer from '../Models/Customer.js'
+import { auth } from '../middleware/auth.js'
+import { requireAdmin } from '../middleware/admin.js'
+import { FACEBOOK_GRAPH_API } from './fb.js'
+import { getFacebookRuntimeSettings } from './facebook-settings.js'
 
 const router = express.Router()
+const orderBaseUrl = 'https://weliveapp.netlify.app/order'
 
-// Define a message verify token (custom)
-const WEBHOOKS_VERIFY_TOKEN = process.env.WEBHOOKS_VERIFY_TOKEN || 'message001'
-const PAGE_ACCESS_TOKEN = process.env.PAGE_ACCESS_TOKEN
-let received_updates = []
-
-router.get('/', (req, res) => {
-  res
-    .status(200)
-    .send('<pre>' + JSON.stringify(received_updates, null, 2) + '</pre>')
+router.get('/', (_req, res) => {
+  res.status(200).send('Messenger webhook')
 })
 
-//! Meta เปิด Mode: Live Preview สำหรับ Test
-
-// GET: /api/webhooks/chatbot
-router.get('/chatbot', (req, res) => {
-  let mode = req.query['hub.mode']
-  let verifyToken = req.query['hub.verify_token']
-  let challenge = req.query['hub.challenge']
-
-  if (mode === 'subscribe' && verifyToken === WEBHOOKS_VERIFY_TOKEN) {
-    console.log('WEBHOOK_VERIFIED')
-    res.status(200).send(challenge)
-  } else {
-    // Return with '403 Forbidden' if verify tokens do not match
-    console.log('403 Forbidden')
-    res.sendStatus(403)
+router.get('/chatbot', async (req, res) => {
+  const { 'hub.mode': mode, 'hub.verify_token': token, 'hub.challenge': challenge } = req.query
+  if (mode !== 'subscribe' || typeof token !== 'string' || typeof challenge !== 'string') {
+    return res.sendStatus(403)
+  }
+  try {
+    const { webhookVerifyToken } = await getFacebookRuntimeSettings()
+    if (!webhookVerifyToken || token !== webhookVerifyToken) return res.sendStatus(403)
+    return res.type('text').send(challenge)
+  } catch {
+    return res.sendStatus(503)
   }
 })
 
-// POST: /api/webhooks/chatbot
-router.post('/chatbot', (req, res) => {
-  let form = req.body
+function isSignedByFacebook(req) {
+  const appSecret = process.env.APP_SECRET
+  const signature = req.get('X-Hub-Signature-256')
+  if (!appSecret || !req.facebookWebhookBody || !/^sha256=[a-f0-9]{64}$/i.test(signature ?? '')) {
+    return false
+  }
+  const expected = createHmac('sha256', appSecret).update(req.facebookWebhookBody).digest()
+  return timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))
+}
 
-  if (form.object === 'page') {
-    form.entry.forEach((entry) => {
-      // Get the body of the webhook event
-      let webhook_event = entry.messaging[0]
-      received_updates.unshift(webhook_event)
+router.post('/chatbot', async (req, res) => {
+  if (!isSignedByFacebook(req)) return res.sendStatus(403)
+  if (req.body.object !== 'page' || !Array.isArray(req.body.entry)) return res.sendStatus(404)
 
-      // Get the sender PSID
-      let sender_psid = webhook_event.sender.id
-      console.log('PSID: ', sender_psid)
+  let settings
+  try {
+    settings = await getFacebookRuntimeSettings()
+  } catch {
+    return res.sendStatus(503)
+  }
 
-      if (webhook_event.message) {
-        handleMessage(sender_psid, webhook_event.message)
-      } else if (webhook_event.postback) {
-        handlePostBack(sender_psid, webhook_event.postback)
-      }
-    })
-    res.status(200).send('EVENT_RECEIVED')
-  } else {
-    res.sendStatus(404) // if event is not from a "page" subscription
+  res.status(200).send('EVENT_RECEIVED')
+  if (!settings.botEnabled || !settings.pageAccessToken) return
+
+  for (const entry of req.body.entry) {
+    const pageId = entry?.id
+    if (typeof pageId !== 'string' || !/^\d+$/.test(pageId) || (settings.pageId && pageId !== settings.pageId)) continue
+    if (!Array.isArray(entry.messaging)) continue
+    for (const event of entry.messaging) {
+      const psid = event?.sender?.id
+      if (event?.message?.is_echo || typeof psid !== 'string' || !/^\d+$/.test(psid) || psid === pageId) continue
+      if (event.recipient?.id !== pageId) continue
+
+      const task = event.message
+        ? handleMessage(settings, pageId, psid, event.message)
+        : handlePostBack(settings, pageId, psid, event.postback)
+      void task.catch(() => console.warn('Unable to process a Messenger event.'))
+    }
   }
 })
 
-// POST: /api/webhooks/chatbot
-router.post('/chatbot/live', (req, res) => {
-  let { psidFb, orderID } = req.body
-
-  sendMessageInFacebookLive(psidFb, orderID)
-    .then(() => res.status(200).send('Sent Success'))
-    .catch((error) => res.status(500).send('Chatbot Error :'))
+router.post('/chatbot/live', auth, requireAdmin, async (req, res) => {
+  const { orderID } = req.body
+  if (typeof orderID !== 'string' || !/^[a-f0-9]{24}$/i.test(orderID)) return res.sendStatus(400)
+  const order = await Order.findById(orderID).select('-picture_payment').exec()
+  if (!order) return res.sendStatus(404)
+  const sent = await sendMessageInFacebookLive(order)
+  return res.json({ sent })
 })
 
-//TODO: Handle Message Events
-async function handleMessage(sender_psid, received_message) {
+export function facebookPageScope(field, pageId, includeLegacy) {
+  return { [field]: { $in: [...(pageId ? [pageId] : []), ...(includeLegacy ? [null, ''] : [])] } }
+}
+
+export function usesLegacyFacebookPage(settings, pageId) {
+  return Boolean(settings && (!settings.pageId || settings.legacyPageId === pageId))
+}
+
+function formatTemplate(template, name, orderUrl = '') {
+  return template.replace(/\{\{(name|orderUrl)\}\}/g, (_placeholder, field) => field === 'name' ? name : orderUrl)
+}
+
+async function handleMessage(settings, pageId, sender_psid, received_message) {
   let response
 
   try {
     // ดึงชื่อผู้ใช้จาก PSID
-    const userProfile = await getUserProfileName(sender_psid)
+    const userProfile = await getUserProfileName(settings.pageAccessToken, sender_psid)
+    if (!userProfile?.name || userProfile.id !== sender_psid) return
+    const legacy = usesLegacyFacebookPage(settings, pageId)
+    const psidScope = { psidFb: { $in: [sender_psid, null, ''] } }
 
     let userData = {
       psidFb: userProfile.id || '',
       picture_profile: userProfile.picture || [],
+      messengerPageId: pageId,
     }
 
     // ค้นหาลูกค้าที่มีอยู่แล้ว
     let existingCustomer = await Customer.findOne({
       nameFb: userProfile.name,
+      ...facebookPageScope('messengerPageId', pageId, legacy),
+      ...psidScope,
     }).exec()
 
     if (!existingCustomer) {
@@ -96,21 +123,28 @@ async function handleMessage(sender_psid, received_message) {
         email: '',
         picture_profile: userProfile.picture || '',
         psidFb: userProfile.id || '',
+        messengerPageId: pageId,
       }
-      Customer.create(customer) // สร้างลูกค้าใหม่
+      await Customer.create(customer)
     } else {
       existingCustomer = await Customer.findByIdAndUpdate(
         existingCustomer._id,
-        userData,
-        { useFindAndModify: false }
+        userData
       )
     }
 
     // ค้นหาออเดอร์ของผู้ใช้ใน MongoDB
     const order = await Order.findOneAndUpdate(
-      { nameFb: userProfile.name, isPayment: false }, // ค้นหาเอกสารที่มี nameFb ตรงตามที่กำหนด
-      userData, // อัปเดตข้อมูลที่ต้องการ
-      { sort: { createdAt: -1 }, new: true } // เรียงลำดับตาม createdAt และคืนค่าเอกสารใหม่
+      {
+        nameFb: userProfile.name,
+        isPayment: false,
+        isDelete: { $ne: true },
+        ...facebookPageScope('facebookPageId', pageId, legacy),
+        ...facebookPageScope('messengerPageId', pageId, true),
+        ...psidScope,
+      },
+      { ...userData, facebookPageId: pageId },
+      { sort: { createdAt: -1 }, returnDocument: 'after' } // เรียงลำดับตาม createdAt และคืนค่าเอกสารใหม่
     )
       .select('-picture_payment')
       .exec()
@@ -119,18 +153,18 @@ async function handleMessage(sender_psid, received_message) {
     if (received_message.text) {
       if (order) {
         response = {
-          text: `สวัสดีคุณ ${userProfile.name} คุณมีคำสั่งซื้อ. หากต้องการรายละเอียดเพิ่มเติมกรุณาเข้าลิงก์: https://weliveapp.netlify.app/order/${order._id}`,
+          text: formatTemplate(settings.welcomeMessage, userProfile.name, `${orderBaseUrl}/${order._id}`),
         }
       } else {
         response = {
-          text: `ไม่พบคำสั่งซื้อสำหรับคุณ ${userProfile.name} รอติดตามการถ่ายทอดสดขายสินค้าและสั่งสินค้าอีกครั้ง`,
+          text: formatTemplate(settings.noOrderMessage, userProfile.name),
         }
       }
     }
     // กรณีที่ผู้ใช้ส่งรูปภาพ
     else if (received_message.attachments) {
       // Get the URL of the message attachment
-      let attachment_url = received_message.attachments[0].payload.url
+      const attachment_url = received_message.attachments[0]?.payload?.url
 
       if (order) {
         // Respond with a generic template showing the order URL and asking for confirmation
@@ -142,12 +176,12 @@ async function handleMessage(sender_psid, received_message) {
               elements: [
                 {
                   title: `คุณ ${userProfile.name} มีคำสั่งซื้อ`,
-                  subtitle: `คลิกลิงก์เพื่อตรวจสอบคำสั่งซื้อเพิ่มเติม`,
-                  image_url: attachment_url, // รูปภาพที่ผู้ใช้ส่งมา
+                  subtitle: settings.attachmentOrderMessage,
+                  ...(attachment_url ? { image_url: attachment_url } : {}),
                   buttons: [
                     {
                       type: 'web_url',
-                      url: `https://weliveapp.netlify.app/order/${order._id}`,
+                      url: `${orderBaseUrl}/${order._id}`,
                       title: 'ยืนยันออเดอร์',
                     },
                     {
@@ -168,220 +202,137 @@ async function handleMessage(sender_psid, received_message) {
         }
       } else {
         response = {
-          text: `ไม่พบคำสั่งซื้อในระบบสำหรับชื่อ "${userProfile.name}".`,
+          text: formatTemplate(settings.noOrderMessage, userProfile.name),
         }
       }
     }
-  } catch (error) {
-    console.error('Error handling message:', error) // เพิ่มการ log ข้อผิดพลาด
+  } catch {
+    console.warn('Unable to look up the Messenger customer or order.')
     response = {
       text: 'ขออภัย เกิดข้อผิดพลาดในการดึงข้อมูลคำสั่งซื้อของคุณ กรุณาลองใหม่อีกครั้ง',
     }
   }
 
   // ส่งข้อความ response กลับไปยังผู้ใช้
-  await callSendAPI(sender_psid, response) // ใช้ await เพื่อรอการส่ง API สำเร็จ
+  if (response) await sendMessengerMessage(settings, pageId, sender_psid, response)
 }
 
 // Handle "messaging_postback" Events
-function handlePostBack(sender_psid, received_postback) {
-  let response
+async function handlePostBack(settings, pageId, sender_psid, received_postback) {
+  const payload = received_postback?.payload
+  if (payload !== 'yes' && payload !== 'no') return
 
-  // Get the payload for the postback
-  let payload = received_postback.payload
-
-  // Set the response based on the postback payload
-  if (payload === 'yes') {
-    response = {
-      text: 'คำสั่งซื้อของคุณได้รับการยืนยันแล้ว เราจะดำเนินการโดยเร็วที่สุด',
-    }
-  } else if (payload === 'no') {
-    response = {
-      text: 'คำสั่งซื้อของคุณถูกยกเลิกแล้ว แจ้งให้เราทราบหากคุณต้องการความช่วยเหลือใด ๆ',
-    }
-  }
-  // Send the message to acknowledge the postback
-  callSendAPI(sender_psid, response)
+  const text = payload === 'yes' ? settings.confirmedReply : settings.cancelledReply
+  await sendMessengerMessage(settings, pageId, sender_psid, { text })
 }
 
-// ส่งข้อความไปยัง Messenger API
-async function callSendAPI(sender_psid, response) {
-  // Construct the message body
-  let request_body = {
-    recipient: {
-      id: sender_psid,
-    },
-    message: response,
-  }
+function sendMessengerMessage(settings, pageId, psid, message) {
+  return axios.post(
+    `${FACEBOOK_GRAPH_API}/${pageId || 'me'}/messages`,
+    { recipient: { id: psid }, message },
+    { headers: { Authorization: `Bearer ${settings.pageAccessToken}` }, timeout: 6000 }
+  )
+}
 
-  // Send the HTTP request to the Messenger Platform
+async function getUserProfileName(accessToken, psid) {
+  const { data } = await axios.get(
+    `${FACEBOOK_GRAPH_API}/${psid}`,
+    { params: { fields: 'id,name,picture' }, headers: { Authorization: `Bearer ${accessToken}` }, timeout: 6000 }
+  )
+  return data
+}
+
+async function sendOrderMessage(order, buildMessage) {
+  if (!order || typeof order.psidFb !== 'string' || !/^\d+$/.test(order.psidFb)) return false
   try {
-    await axios.post(
-      'https://graph.facebook.com/v19.0/me/messages',
-      request_body,
-      {
-        params: {
-          access_token: PAGE_ACCESS_TOKEN,
-        },
-      }
-    )
-    console.log('Message sent!')
-  } catch (error) {
-    console.log('Unable to send message')
+    const settings = await getFacebookRuntimeSettings()
+    if (!settings.botEnabled || !settings.pageAccessToken) return false
+
+    if (settings.pageId) {
+      const legacy = usesLegacyFacebookPage(settings, settings.pageId)
+      if ((order.facebookPageId || !legacy) && order.facebookPageId !== settings.pageId) return false
+      if ((order.messengerPageId || !legacy) && order.messengerPageId !== settings.pageId) return false
+    }
+
+    const message = buildMessage(settings)
+    if (!message) return false
+    await sendMessengerMessage(settings, settings.pageId, order.psidFb, message)
+    return true
+  } catch {
+    console.warn('Unable to deliver the order notification through Messenger.')
+    return false
   }
 }
 
-// ดึงข้อมูลผู้ใช้จาก Graph API
-async function getUserProfileName(psid) {
-  try {
-    let response = await axios.get(
-      `https://graph.facebook.com/${psid}?fields=id,name,picture&access_token=${PAGE_ACCESS_TOKEN}`
-    )
-    return response.data
-  } catch (error) {
-    console.error('Error fetching user profile:', error)
-    throw new Error('Unable to fetch user profile')
-  }
-}
+const messengerImage = 'https://weliveapp.netlify.app/assets/logo-lw_6-qUb.png'
 
-export const sendExpressMessage = async (psid, orderID) => {
-  let response = {
-    recipient: { id: psid },
-    message: {
-      attachment: {
-        type: 'template',
-        payload: {
-          template_type: 'generic',
-          elements: [
-            {
-              title: 'สินค้าได้ถูกจัดส่งแล้ว',
-              subtitle: `คลิกลิงก์เพื่อตรวจสอบและติดตามเลขพัสดุ`,
-              image_url:
-                'https://weliveapp.netlify.app/assets/logo-lw_6-qUb.png',
-              buttons: [
-                {
-                  type: 'web_url',
-                  url: `https://weliveapp.netlify.app/order/${orderID}`,
-                  title: 'ดูรายละเอียดคำสั่งซื้อ',
-                },
-              ],
-            },
-          ],
-        },
+function orderLinkMessage(order, title, subtitle) {
+  return {
+    attachment: {
+      type: 'template',
+      payload: {
+        template_type: 'generic',
+        elements: [{
+          title,
+          subtitle,
+          image_url: messengerImage,
+          buttons: [{
+            type: 'web_url',
+            url: `${orderBaseUrl}/${order._id}`,
+            title: 'ดูรายละเอียดคำสั่งซื้อ',
+          }],
+        }],
       },
     },
   }
-
-  return axios.post(
-    `https://graph.facebook.com/v21.0/me/messages?access_token=${PAGE_ACCESS_TOKEN}`,
-    response
-  )
-  // return res.data.recipient_id
 }
 
-export const sendMessageInFacebookLive = async (psid, orderID) => {
-  try {
-    // ค้นหาออเดอร์จากฐานข้อมูลโดยใช้ orderID
-    const order = await Order.findById(orderID)
-      .select('-picture_payment')
-      .exec()
+export function sendExpressMessage(order) {
+  return sendOrderMessage(order, ({ shippingMessage }) =>
+    orderLinkMessage(order, 'สินค้าได้ถูกจัดส่งแล้ว', shippingMessage)
+  )
+}
 
-    if (!order) {
-      throw new Error('Order not found')
-    }
+export function sendMessageInFacebookLive(order) {
+  return sendOrderMessage(order, ({ liveOrderMessage }) => {
+    const { orders } = order
+    if (!orders?.length) return null
 
-    const { orders, name, tel, address } = order
-
-    if (orders.length === 0) {
-      throw new Error('No orders found')
-    }
-
-    // สมมติค่าจัดส่ง
     const shippingCost = 50
-
-    // คำนวณยอดรวมราคาสินค้าทั้งหมด
     const totalPrice = orders.reduce(
       (total, item) => total + item.price * item.quantity,
       0
     )
-
-    // คำนวณตำแหน่งของรายการสินค้าล่าสุด
-    const lastIndex = orders.length - 1
-    const lastItem = orders[lastIndex]
-
-    // ใช้ toLocaleString() เพื่อจัดรูปแบบตัวเลขให้มี comma
+    const lastItem = orders.at(-1)
     const formattedPrice = (lastItem.price * lastItem.quantity).toLocaleString()
     const formattedShippingCost = shippingCost.toLocaleString()
     const formattedTotalPrice = (totalPrice + shippingCost).toLocaleString()
+    const header = `ออเดอร์จาก Live สด\n${liveOrderMessage}\n[`
+    const summary = ` x${lastItem.quantity}] = ${formattedPrice} บาท\nค่าจัดส่ง: ${formattedShippingCost} บาท\nยอดรวม: ${formattedTotalPrice} บาท`
+    // The Messenger button template allows up to 640 characters.
+    const nameLimit = Math.max(0, 640 - header.length - summary.length)
+    const name = String(lastItem.name ?? '').slice(0, nameLimit).replace(/[\uD800-\uDBFF]$/, '')
 
-    // เตรียม subtitle สำหรับรายการสินค้าล่าสุด
-    const subtitle = `[${lastItem.name} x${lastItem.quantity}] = ${formattedPrice} บาท\nค่าจัดส่ง: ${formattedShippingCost} บาท\nยอดรวม: ${formattedTotalPrice} บาท`
-
-    // สร้าง response สำหรับรายการสินค้าล่าสุด
-    let response = {
-      recipient: { id: psid },
-      message: {
-        attachment: {
-          type: 'template',
-          payload: {
-            template_type: 'coupon',
-            title: `ออเดอร์จาก Live สด`,
-            subtitle, // ใช้ subtitle ของสินค้าล่าสุด
-            coupon_url: `https://weliveapp.netlify.app/order/${order._id}`,
-            coupon_url_button_title: 'ยืนยันออเดอร์',
-            coupon_pre_message: 'ยืนยันการสั่งซื้อของคุณด้านล่าง!',
-            image_url: 'https://weliveapp.netlify.app/assets/logo-lw_6-qUb.png',
-            payload: 'รายละเอียดออเดอร์',
-          },
-        },
-      },
-    }
-
-    console.log('Sending message for the latest order item')
-
-    // ส่งข้อความไปยังผู้ใช้ผ่าน Messenger API
-    await axios
-      .post(
-        `https://graph.facebook.com/v21.0/me/messages?access_token=${PAGE_ACCESS_TOKEN}`,
-        response
-      )
-      .then(() => console.log('Message sent successfully'))
-  } catch (error) {
-    console.error('Error sending message:', error.message)
-  }
-}
-
-export const ccOrderByComment = (psid, orderID) => {
-  let response = {
-    recipient: { id: psid },
-    message: {
+    return {
       attachment: {
         type: 'template',
         payload: {
-          template_type: 'generic',
-          elements: [
-            {
-              title: 'คุณได้ยกเลิกออเดอร์แล้ว',
-              subtitle: `คุณสามารถคอมเมนต์สั่งซื้อสินค้าใหม่อีกครั้งในไลฟ์สดได้ หากต้องการดูรายละเอียดเพิ่มเติมคลิกที่นี่`,
-              image_url:
-                'https://weliveapp.netlify.app/assets/logo-lw_6-qUb.png',
-              buttons: [
-                {
-                  type: 'web_url',
-                  url: `https://weliveapp.netlify.app/order/${orderID}`,
-                  title: 'ดูรายละเอียดคำสั่งซื้อ',
-                },
-              ],
-            },
-          ],
+          template_type: 'button',
+          text: `${header}${name}${summary}`,
+          buttons: [{
+            type: 'web_url',
+            url: `${orderBaseUrl}/${order._id}`,
+            title: 'ยืนยันออเดอร์',
+          }],
         },
       },
-    },
-  }
+    }
+  })
+}
 
-  return axios.post(
-    `https://graph.facebook.com/v21.0/me/messages?access_token=${PAGE_ACCESS_TOKEN}`,
-    response
+export function ccOrderByComment(order) {
+  return sendOrderMessage(order, ({ cancelledOrderMessage }) =>
+    orderLinkMessage(order, 'คุณได้ยกเลิกออเดอร์แล้ว', cancelledOrderMessage)
   )
 }
 

@@ -6,13 +6,15 @@ import DailyStock from '../Models/DailyStock.js'
 
 import {
   ccOrderByComment,
+  facebookPageScope,
   sendExpressMessage,
   sendMessageInFacebookLive,
+  usesLegacyFacebookPage,
 } from '../services/webhooks.js'
+import { getFacebookRuntimeSettings } from '../services/facebook-settings.js'
 
 import PDFDocument from 'pdfkit'
 import QRCode from 'qrcode'
-import { createCanvas } from 'canvas'
 import bwipjs from 'bwip-js'
 
 import fs from 'fs'
@@ -232,6 +234,19 @@ export const printPDF = async (req, res) => {
   }
 }
 
+async function orderPageContext(value) {
+  const pageId = typeof value === 'string' && /^[1-9]\d{0,29}$/.test(value) ? value : ''
+  const settings = await getFacebookRuntimeSettings().catch(() => null)
+  const recipientPageId = pageId || (
+    settings?.pageId && usesLegacyFacebookPage(settings, settings.pageId) ? settings.pageId : ''
+  )
+  return {
+    pageId,
+    orderScope: facebookPageScope('facebookPageId', pageId, !pageId || usesLegacyFacebookPage(settings, pageId)),
+    customerScope: facebookPageScope('messengerPageId', recipientPageId, !recipientPageId || usesLegacyFacebookPage(settings, recipientPageId)),
+  }
+}
+
 //TODO: สร้างออเดอร์อัตโนมัติจาก GetComment.jsx ส่งข้อมูลมาให้
 export const create = async (req, res) => {
   try {
@@ -242,12 +257,15 @@ export const create = async (req, res) => {
 
     let form = req.body
     let productToAdd = form.orders[0] // สินค้าที่ต้องการเพิ่ม
+    const { pageId, orderScope, customerScope } = await orderPageContext(form.facebookPageId)
 
     // console.log(form)
 
     // ค้นหาลูกค้าที่มีอยู่แล้ว
     let existingCustomer = await Customer.findOne({
       nameFb: form.nameFb,
+      ...customerScope,
+      ...(form.idFb ? { idFb: { $in: [form.idFb, null, ''] } } : {}),
     }).exec()
 
     if (!existingCustomer) {
@@ -258,8 +276,9 @@ export const create = async (req, res) => {
         email: form.email || '',
         picture_profile: form.picture_profile || '',
         psidFb: '',
+        messengerPageId: pageId,
       }
-      Customer.create(customer)
+      existingCustomer = await Customer.create(customer)
     } else {
       let customer = {
         idFb: form.idFb || '',
@@ -267,8 +286,7 @@ export const create = async (req, res) => {
       }
       existingCustomer = await Customer.findByIdAndUpdate(
         existingCustomer._id,
-        customer,
-        { useFindAndModify: false }
+        customer
       )
     }
 
@@ -297,6 +315,8 @@ export const create = async (req, res) => {
       updateBy: '',
       date_added: new Date(),
       psidFb: existingCustomer.psidFb || '',
+      facebookPageId: pageId,
+      messengerPageId: existingCustomer.messengerPageId || '',
     }
 
     // ค้นหาออเดอร์ที่ยังไม่ไม่ได้ส่งสลิปการชำระเงิน
@@ -306,22 +326,26 @@ export const create = async (req, res) => {
       isDelete: false,
       complete: false,
       sended: false,
+      ...orderScope,
     }).exec()
 
     if (!existingOrder) {
       // ถ้าไม่มีออเดอร์ที่ยังไม่ได้ส่งสลิปชำระเงิน ให้สร้างออเดอร์ใหม่
-      Order.create(data).then((doc) => {
-        sendMessageInFacebookLive(existingCustomer.psidFb, doc._id)
-          .then(() => res.status(200).json(doc))
-          .catch(() =>
-            res.status(500).json({ error: 'Failed to send message' })
-          )
-      })
+      const order = await Order.create(data)
+      void sendMessageInFacebookLive(order)
+      return res.status(200).json(order)
     } else {
       // ตรวจสอบว่าสินค้ารหัสเดิมมีอยู่ในออเดอร์แล้วหรือไม่
       let existingProduct = existingOrder.orders.find(
         (o) => o.id === productToAdd.id
       )
+
+      const orderFields = pageId ? { facebookPageId: pageId } : {}
+      if (!existingOrder.psidFb && existingCustomer.psidFb) {
+        orderFields.psidFb = existingCustomer.psidFb
+        orderFields.messengerPageId = existingCustomer.messengerPageId || ''
+      }
+      const orderUpdate = Object.keys(orderFields).length ? { $set: orderFields } : {}
 
       if (existingProduct) {
         // ถ้ามีสินค้ารหัสเดิมอยู่แล้ว ให้อัปเดต quantity ของสินค้านั้น
@@ -330,22 +354,21 @@ export const create = async (req, res) => {
             _id: existingOrder._id,
             'orders.id': productToAdd.id,
           },
-          { $inc: { 'orders.$.quantity': productToAdd.quantity } }
+          { ...orderUpdate, $inc: { 'orders.$.quantity': productToAdd.quantity } }
         )
       } else {
         // ถ้าไม่มีสินค้ารหัสเดิม ให้เพิ่มสินค้าลงในออเดอร์
         await Order.updateOne(
           { _id: existingOrder._id },
-          { $push: { orders: productToAdd } }
+          { ...orderUpdate, $push: { orders: productToAdd } }
         )
       }
 
       //  คืนค่าออเดอร์ที่อัปเดตแล้ว
       let updatedOrder = await Order.findById(existingOrder._id).exec()
 
-      sendMessageInFacebookLive(existingCustomer.psidFb, updatedOrder._id)
-        .then(() => res.status(200).json(updatedOrder))
-        .catch(() => res.status(500).json({ error: 'Failed to send message' }))
+      void sendMessageInFacebookLive(updatedOrder)
+      return res.status(200).json(updatedOrder)
     }
   } catch (error) {
     // console.error('Error processing request :', error)
@@ -395,9 +418,7 @@ export const update = async (req, res) => {
     // console.log(form) // ตรวจสอบข้อมูลที่ได้รับจาก form-data
 
     // อัปเดตข้อมูล products ภายใน Order
-    let updatedOrder = await Order.findByIdAndUpdate(form._id, form, {
-      useFindAndModify: false,
-    })
+    let updatedOrder = await Order.findByIdAndUpdate(form._id, form)
 
     console.log('Document updated sale order')
     res.json(updatedOrder)
@@ -411,7 +432,7 @@ export const update = async (req, res) => {
 export const remove = (req, res) => {
   let _id = req.body._id
 
-  Order.findOneAndDelete(_id, { useFindAndModify: false })
+  Order.findOneAndDelete(_id)
     .exec()
     .then(() => {
       Order.find()
@@ -459,12 +480,12 @@ export const reject = async (req, res) => {
         await DailyStock.findByIdAndUpdate(
           dailyStock._id, // The ID of the DailyStock to update
           { products: dailyStock.products }, // The updated products array
-          { new: true, useFindAndModify: false } // Return the updated document
+          { returnDocument: 'after' }
         )
       })
 
     // Update the order with isDelete = true
-    await Order.findByIdAndUpdate(form._id, data, { useFindAndModify: false })
+    await Order.findByIdAndUpdate(form._id, data)
 
     // Retrieve the updated order and respond
     let updatedOrder = await Order.findById(form._id).exec()
@@ -499,7 +520,7 @@ export const payment = (req, res) => {
   //   }
   // })
 
-  Order.findByIdAndUpdate(form._id, data, { useFindAndModify: false })
+  Order.findByIdAndUpdate(form._id, data)
     .exec()
     .then(() => {
       Order.findById(form._id)
@@ -520,7 +541,7 @@ export const setOrderComplete = (req, res) => {
   }
 
   // อัปเดตสถานะออเดอร์เป็น complete
-  Order.findByIdAndUpdate(id, data, { useFindAndModify: false })
+  Order.findByIdAndUpdate(id, data)
     .exec()
     .then(() => {
       console.log('REQ Body Come : ', productsInOrder)
@@ -556,7 +577,7 @@ export const setOrderComplete = (req, res) => {
                 'products.$.remaining': -productInOrder.quantity,
               },
             },
-            { new: true }
+            { returnDocument: 'after' }
           )
             .exec()
             .then((doc) => {
@@ -583,37 +604,22 @@ export const setOrderSended = async (req, res) => {
     console.log('Endpoint for changing status Sended :', req.params.id)
     const { id } = req.params
 
-    let order = await Order.findById(id)
-      .exec()
-      .catch((err) => res.status(404).json({ message: 'Order not fount' }))
+    const order = await Order.findById(id).exec()
+    if (!order) return res.status(404).json({ message: 'Order not found' })
 
     // Toggle the sended status
     order.sended = !order.sended
 
     if (order.sended === false) {
       order.express = ''
-    } else {
-      // Update express if provided
-      if (req.body.express) {
-        order.express = req.body.express
-
-        // ส่งแชทบอท Messenger ให้ลูกค้าหลัง จากการเปลี่ยนสถานะ { "sended": true }
-        sendExpressMessage(order.psidFb, order._id)
-          .then((res) => {
-            console.log('Message sent successfully :', res.data.recipient_id)
-          })
-          .catch((err) => {
-            console.error('Error sending message:', err)
-          })
-      }
+    } else if (req.body.express) {
+      order.express = req.body.express
     }
 
     // Save the updated order
     await order.save()
-
-    Order.findById(id)
-      .exec()
-      .then((doc) => res.status(200).json(doc))
+    if (order.sended && req.body.express) void sendExpressMessage(order)
+    return res.status(200).json(order)
   } catch (error) {
     res.status(500).json({ error: error.message })
   }
@@ -718,24 +724,25 @@ export const getOrderForReport = async (req, res) => {
   }
 }
 
-export const ccOrder = (req, res) => {
-  // console.log(req.body)
-  let form = req.body
-  let data = {
-    isPayment: false,
-    isDelete: form.isDelete || true,
+export const ccOrder = async (req, res) => {
+  const { idFb, facebookPageId } = req.body
+  if (typeof idFb !== 'string' || !idFb.trim()) {
+    return res.status(400).json({ message: 'Facebook customer ID is required.' })
   }
+  try {
+    const { pageId, orderScope } = await orderPageContext(facebookPageId)
+    const order = await Order.findOneAndUpdate(
+      { idFb, isPayment: false, ...orderScope },
+      { isDelete: true, ...(pageId ? { facebookPageId: pageId } : {}) },
+      { returnDocument: 'after' }
+    ).exec()
+    if (!order) return res.status(404).json({ message: 'Order not found' })
 
-  Order.findOneAndUpdate({ idFb: form.idFb, isPayment: false }, data, {
-    useFindAndModify: false,
-  })
-    .exec()
-    .then((doc) => {
-      ccOrderByComment(doc.psidFb, doc._id).then(() =>
-        res.status(200).json(doc)
-      )
-    })
-    .catch((error) => res.status(500).json({ message: error }))
+    void ccOrderByComment(order)
+    return res.status(200).json(order)
+  } catch {
+    return res.status(500).json({ message: 'Unable to cancel the order.' })
+  }
 }
 
 export const ccOrderV2 = (req, res) => {

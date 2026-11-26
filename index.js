@@ -14,6 +14,7 @@ import cookieParser from 'cookie-parser'
 import webhooks from './services/webhooks.js'
 
 const app = express()
+app.set('query parser', 'extended')
 
 /* --- API Spec --- */
 const options = {
@@ -48,10 +49,26 @@ const swagger = swaggerJsdoc(options)
 /* --- Middleware --- */
 app.use(cors())
 app.use(express.urlencoded({ extended: true })) // body-parser
-app.use(express.json({ limit: '1mb' })) // parser-json data sent in request.body
+app.use(express.json({
+  limit: '1mb',
+  verify(req, _res, body) {
+    if (/^\/webhooks\/chatbot\/?$/i.test(req.path)) req.facebookWebhookBody = body
+  },
+}))
+app.use((req, res, next) => {
+  if (req.body === undefined) {
+    req.body = {}
+  }
+  next()
+})
 app.use(cookieParser())
 
 if (process.env.NODE_ENV != 'production') {
+  morgan.token('url', (req) => {
+    const url = req.originalUrl || req.url
+    const [path] = url.split('?', 1)
+    return /^(?:\/api\/fb-sdk|\/webhooks\/chatbot)\/?$/i.test(path) ? path : url
+  })
   app.use(morgan('dev'))
   app.get('/', (req, res) => res.redirect('api-docs'))
   app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swagger))
@@ -77,13 +94,19 @@ app.use((req, res) => {
 /* --- Server --- */
 const port = process.env.PORT || 8000
 const runApp = () => {
-  try {
-    app.listen(port, () => {
+  const onListen = (error) => {
+    if (error) {
+      console.log(error)
+      process.exit(1)
+    } else {
       console.log('Server running at http://localhost:%s', port)
-    })
+    }
+  }
+
+  try {
+    app.listen(port, onListen)
   } catch (error) {
-    console.log(error)
-    process.exit(1)
+    onListen(error)
   }
 }
 

@@ -1,118 +1,103 @@
 import 'dotenv/config'
-import crypto from 'crypto'
 
 const APP_ID = process.env.APP_ID
 const APP_SECRET = process.env.APP_SECRET
 
-const FACEBOOK_GRAPH_API = 'https://graph.facebook.com/v21.0'
+export const FACEBOOK_GRAPH_API = 'https://graph.facebook.com/v27.0'
 
-//? https://developers.facebook.com/docs/facebook-login/guides/access-tokens/get-long-lived/?locale=th_TH
-export const getUserLongLivedAccessToken = async (token) => {
-  const response = await fetch(
-    `${FACEBOOK_GRAPH_API}/oauth/access_token?grant_type=fb_exchange_token&client_id=${APP_ID}&client_secret=${APP_SECRET}&fb_exchange_token=${token}`
-  )
-  const data = await response.json()
+export class FacebookLoginError extends Error {
+  constructor(status, message, metaCode) {
+    super(message)
+    this.status = status
+    this.metaCode = Number.isInteger(metaCode) ? metaCode : undefined
+  }
+}
 
-  if (response.ok) {
-    return data.access_token
+const invalidTokenMessage = 'Facebook access token is invalid or expired. Sign in again.'
+const unavailableMessage = 'Facebook sign-in is temporarily unavailable. Try again.'
+
+async function requestFacebookLogin(path, { params, accessToken } = {}) {
+  const url = new URL(`${FACEBOOK_GRAPH_API}/${path}`)
+  url.search = new URLSearchParams(params)
+
+  let response
+  let data
+  try {
+    response = await fetch(url, {
+      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined,
+      redirect: 'error',
+      signal: AbortSignal.timeout(6000),
+    })
+    data = await response.json()
+  } catch {
+    throw new FacebookLoginError(502, unavailableMessage)
   }
 
-  throw new Error('User access token failed')
-}
-
-//? https://developers.facebook.com/docs/facebook-login/guides/access-tokens/ (token การเข้าถึง App)
-//TODO: (1) สร้างคำขอไปยัง API ของ Facebook ในนามของแอป ที่ไม่ใช่ในนามของผู้ใช้
-/* หลังได้รับ response ซึ่งจะสามารถใช้ เพื่อปรับแต่ง parameters ของแอป
-    - สร้าง และจัดการผู้ใช้ขั้นทดสอบ
-    - หรือ อ่านข้อมูลเชิงลึกของแอป */
-export const getAppAccessToken = async () => {
-  const response = await fetch(
-    `https://graph.facebook.com/oauth/access_token?client_id=${APP_ID}&client_secret=${APP_SECRET}&grant_type=client_credentials`
-  )
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error('App access token failed')
-  }
-
-  return data.access_token //422988337380571|Wwmtig1WYSo0Ij9wkoxD9MB0kVc
-}
-
-//? https://developers.facebook.com/docs/graph-api/reference/v20.0/debug_token
-//TODO: (2) แก้ไขจุดบกพร่องของปัญหาที่เกิดกับชุด token การเข้าถึงจำนวนมากได้
-/* ฟังก์ชันส่งข้อมูลคืน Meta เกี่ยวกับ token การเข้าถึงที่กำหนดรวมถึงข้อมูล เช่น
-    - ผู้ใช้ที่ออก token ให้ (ฟังก์ชันนี้นั่นเอง),
-    - สถานะการใช้งานของ token,
-    - เวลาหมดอายุของ token และสิทธิ์การอนุญาตที่แอปมีให้สำหรับผู้ใช้ */
-export const debugToken = async (appAccessToken, token) => {
-  const response = await fetch(
-    `${FACEBOOK_GRAPH_API}/debug_token?input_token=${token}&access_token=${appAccessToken}`
-  )
-  const data = await response.json()
-
-  return data.data.scopes
-}
-/*
-ข้อมูลสิทธิ์การอนุญาตที่แอปมีให้สำหรับผู้ใช้ (ส่ง token ไปให้ Meta ตรวจสอบการแก้ไขจุดบกพร่องและข้อผิดพลาด)
-GET: https://graph.facebook.com/v20.0/debug_token?input_token=${USER_ACCESS_TOKEN}&access_token=${APP_ACCESS_TOKEN}
-
-return data.data.scopes
-[
-  'user_videos',
-  'email',
-  'publish_video',
-  'pages_show_list',
-  'pages_read_engagement',
-  'public_profile'
-]
-*/
-
-//? https://developers.facebook.com/docs/facebook-login/guides/access-tokens (token การเข้าถึง Pages)
-//TODO: (3)
-/* หลังได้รับการอนุมัติ การเข้าถึงผู้ใช้แล้ว ถึงจะสามารถนำมาใช้เพื่อรับ token การเข้าถึงเพจผ่าน Graph API
-    - อ่าน เขียน 
-    - และปรับแต่งข้อมูลของเพจ Facebook */
-export const getPagesBasedOnToken = async (userToken) => {
-  const response = await fetch(
-    `${FACEBOOK_GRAPH_API}/me/accounts?access_token=${userToken}`
-  )
-
-  const data = await response.json()
-
-  if (response.ok) {
-    return data.data
-  }
-
-  throw new Error('Something went bad')
-}
-/*
-ข้อมูลเพจของผู้ใช้
-GET: https://graph.facebook.com/v20.0/me/accounts?access_token=${USER_ACCESS_TOKEN}
-
-return data.data
-[
-    {
-        "access_token": "EAAGAtKWXZCNsBO8iIiKAmTq3TtwyfzZBNWvMOxs7wLDfywmUNCAh3HjRMH5T9ZCI9ZBLAO8Dfbv8cdgL1bFg79ex4ndU7MwI9wUlkFlrLmxF1ZAxXunZCb1Tq9atd6fdahu6fVZBE1TNEPfDiEo2RW0cSLoHRu5zZCuKo3mxVpsiD1KrxYhkOVQLNcMvFg8McZBvqNXZA4aMZAQzLWXvnE7DrShkyIaxZASCWYvhFgZDZD",
-        "category": "ร้านขายของชำ",
-        "category_list": [
-            {
-                "id": "150108431712141",
-                "name": "ร้านขายของชำ"
-            }
-        ],
-        "name": "ค้าขาย ร่ำรวย",
-        "id": "349127668282384",
-        "tasks": [
-            "ADVERTISE",
-            "ANALYZE",
-            "CREATE_CONTENT",
-            "MESSAGING",
-            "MODERATE",
-            "MANAGE"
-        ]
+  if (!response.ok || !data || data.error) {
+    const code = data?.error?.code
+    if ([100, 102, 190].includes(code)) {
+      throw new FacebookLoginError(401, invalidTokenMessage, code)
     }
-]
-*/
+    throw new FacebookLoginError(502, unavailableMessage, code)
+  }
+  return data
+}
+
+export async function getFacebookLogin(accessToken) {
+  if (!APP_ID || !APP_SECRET) {
+    throw new FacebookLoginError(503, 'Facebook sign-in is not configured.')
+  }
+
+  let userAccessToken
+  try {
+    const exchange = await requestFacebookLogin('oauth/access_token', {
+      params: {
+        grant_type: 'fb_exchange_token',
+        client_id: APP_ID,
+        client_secret: APP_SECRET,
+        fb_exchange_token: accessToken,
+      },
+    })
+    if (typeof exchange.access_token === 'string' && exchange.access_token.trim()) {
+      userAccessToken = exchange.access_token
+    }
+  } catch (error) {
+    console.warn('Facebook token exchange failed', { code: error.metaCode })
+  }
+
+  // /app identifies the issuing app of the supplied token. /me/permissions is a User edge.
+  const tokenToVerify = userAccessToken || accessToken
+  const [app, profile, permissions] = await Promise.all([
+    requestFacebookLogin('app', { accessToken: tokenToVerify, params: { fields: 'id' } }),
+    requestFacebookLogin('me', {
+      accessToken: tokenToVerify,
+      params: { fields: 'id,name,email,picture' },
+    }),
+    requestFacebookLogin('me/permissions', { accessToken: tokenToVerify }),
+  ])
+  const scopes = Array.isArray(permissions.data)
+    ? permissions.data.filter(({ status }) => status === 'granted').map(({ permission }) => permission)
+    : []
+  if (app.id !== APP_ID || typeof profile.id !== 'string' || !/^\d+$/.test(profile.id) || !scopes.includes('public_profile')) {
+    throw new FacebookLoginError(401, invalidTokenMessage)
+  }
+
+  // Preserve the stored Page credentials when sign-in uses a verified short-lived token.
+  if (!userAccessToken) return { profile, scopes, facebookCredentials: {} }
+
+  const facebookCredentials = { userAccessToken }
+  if (scopes.includes('pages_show_list')) {
+    try {
+      const pages = await requestFacebookLogin('me/accounts', { accessToken: userAccessToken })
+      if (Array.isArray(pages.data)) facebookCredentials.pages = pages.data
+    } catch (error) {
+      console.warn('Facebook Page list request failed', { code: error.metaCode })
+    }
+  } else {
+    facebookCredentials.pages = []
+  }
+  return { profile, scopes, facebookCredentials }
+}
 
 //? https://developers.facebook.com/docs/facebook-login/guides/access-tokens (token การเข้าถึง Pages)
 //TODO: (3)
@@ -158,13 +143,6 @@ export const openLiveVideo = async (me, title, description, accessToken) => {
   } catch (error) {
     throw error
   }
-}
-
-// ฟังก์ชันสำหรับสร้าง appsecret_proof
-export function generateAppSecretProof(userAccessToken) {
-  const hmac = crypto.createHmac('sha256', APP_SECRET)
-  hmac.update(userAccessToken)
-  return hmac.digest('hex')
 }
 
 export const getLiveVideos = async (useAccessToken) => {

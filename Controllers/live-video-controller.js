@@ -1,9 +1,16 @@
 import LiveVideo from '../Models/LiveVideo.js'
 
-export const createLiveVideo = (req, res) => {
+export const createLiveVideo = async (req, res) => {
+  const form = req.body
+  if (!form) return res.status(400).json(false)
+
+  const facebookPageId = typeof form.facebookPageId === 'string' && /^[1-9]\d*$/.test(form.facebookPageId)
+    ? form.facebookPageId
+    : undefined
+
   try {
-    let form = req.body
-    let data = {
+    const data = {
+      ...(facebookPageId && { facebookPageId }),
       facebook_id: form.facebook_id || '',
       facebook_name: form.facebook_name || '',
       title: form.title || '',
@@ -14,14 +21,21 @@ export const createLiveVideo = (req, res) => {
       keyword: form.keyword || '',
     }
 
-    LiveVideo.create(data)
-      .then((doc) => {
-        res.status(200).json(doc)
-      })
-      .catch((error) => res.status(500).json({ message: error.message }))
+    if (facebookPageId && form._id) {
+      const video = { _id: form._id, live_video_id: data.live_video_id }
+      const updated = await LiveVideo.findOneAndUpdate(
+        { ...video, facebookPageId: { $in: [null, ''] } },
+        { $set: { facebookPageId } },
+        { returnDocument: 'after' },
+      ).exec()
+      const existing = updated ?? await LiveVideo.findOne(video).exec()
+      return existing ? res.status(200).json(existing) : res.status(404).json({ message: 'Live history not found' })
+    }
+
+    const doc = await LiveVideo.create(data)
+    res.status(200).json(doc)
   } catch (error) {
-    // res.status(400).json(error)
-    res.status(400).json(false)
+    res.status(500).json({ message: error.message })
   }
 }
 
@@ -47,9 +61,7 @@ export const updateComments = (req, res) => {
     comments: form.comments || [],
   }
 
-  LiveVideo.findOneAndUpdate({ live_video_id: form.live_video_id }, data, {
-    useFindAndModify: false,
-  })
+  LiveVideo.findOneAndUpdate({ live_video_id: form.live_video_id }, data)
     .exec()
     .then(() => {
       LiveVideo.findOne({ live_video_id: form.live_video_id })
@@ -65,7 +77,7 @@ export const updateKeyword = (req, res) => {
     keyword: form.keyword || '',
   }
 
-  LiveVideo.findByIdAndUpdate(form._id, data, { useFindAndModify: false })
+  LiveVideo.findByIdAndUpdate(form._id, data)
     .exec()
     .then(() => {
       LiveVideo.find({})

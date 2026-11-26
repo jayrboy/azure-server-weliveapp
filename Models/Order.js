@@ -24,6 +24,8 @@ let orderSchema = new mongoose.Schema(
     vendorId: String,
     updateBy: String,
     psidFb: String,
+    facebookPageId: String,
+    messengerPageId: String,
     isRestore: {
       type: Boolean,
       default: false,

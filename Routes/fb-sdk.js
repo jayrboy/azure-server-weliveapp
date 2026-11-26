@@ -1,16 +1,7 @@
 import express from 'express'
 import jwt from 'jsonwebtoken'
 
-import {
-  generateAppSecretProof,
-  getUserLongLivedAccessToken,
-  getAppAccessToken,
-  debugToken,
-  getPagesBasedOnToken,
-  postPageOnToken,
-  openLiveVideo,
-  getLiveVideos,
-} from '../services/fb.js'
+import { FacebookLoginError, getFacebookLogin, postPageOnToken, openLiveVideo } from '../services/fb.js'
 
 import User from '../Models/User.js'
 import LiveVideo from '../Models/LiveVideo.js'
@@ -26,31 +17,18 @@ const router = express.Router()
  *   post:
  *     tags: [Facebook SDK]
  *     summary: Handle Facebook login and fetch user data
+ *     security: []
  *     requestBody:
  *       required: true
  *       content:
  *         application/json:
  *           schema:
  *             type: object
+ *             required: [accessToken]
  *             properties:
- *               id:
+ *               accessToken:
  *                 type: string
- *                 description: Facebook user ID
- *               name:
- *                 type: string
- *                 description: User's name
- *               picture:
- *                 type: object
- *                 properties:
- *                   data:
- *                     type: object
- *                     properties:
- *                       url:
- *                         type: string
- *                         description: URL of the user's profile picture
- *               email:
- *                 type: string
- *                 description: User's email
+ *                 description: User access token returned by Facebook Login
  *     responses:
  *       200:
  *         description: Successful operation
@@ -75,53 +53,50 @@ const router = express.Router()
  *                       description: List of user scopes
  */
 router.post('/fb-sdk', async (req, res) => {
-  let form = req.body
-  let userData = {
-    username: req.body.id,
-    name: req.body.name,
-    picture: req.body.picture,
-    email: req.body.email,
+  const accessToken = req.body?.accessToken ?? req.query.token
+  if (typeof accessToken !== 'string' || !accessToken.trim()) {
+    return res.status(400).json({ message: 'Facebook access token is required.' })
   }
 
-  const userAccessToken = await getUserLongLivedAccessToken(req.query.token)
-  const appAccessToken = await getAppAccessToken()
+  try {
+    const { profile, scopes, facebookCredentials } = await getFacebookLogin(accessToken.trim())
+    const user = await User.findOneAndUpdate(
+      { username: profile.id },
+      {
+        $set: {
+          username: profile.id,
+          name: profile.name ?? '',
+          picture: profile.picture ?? [],
+          email: profile.email ?? '',
+          ...facebookCredentials,
+        },
+      },
+      { returnDocument: 'after', upsert: true }
+    )
 
-  // Generate appsecret_proof
-  const appSecretProof = generateAppSecretProof(userAccessToken)
-  console.log('App Secret Proof:', appSecretProof)
-
-  const scopes = await debugToken(appAccessToken, userAccessToken)
-  const pages = await getPagesBasedOnToken(userAccessToken)
-
-  let user = await User.findOneAndUpdate(
-    { username: form.id },
-    { $set: { ...userData, userAccessToken, pages } },
-    { new: true, useFindAndModify: false, upsert: true }
-  )
-
-  let payload = {
-    user: {
-      _id: user._id,
-      username: user.username,
-      name: user.name || '',
-      email: user.email || '',
-      picture: user.picture || [],
-      role: user.role || '',
-      userAccessToken: user.userAccessToken || '',
-      pages: user.pages || [],
-    },
-    scopes,
-  }
-
-  jwt.sign(
-    payload,
-    process.env.JWT_SECRET,
-    { expiresIn: '1d' },
-    (err, token) => {
-      if (err) throw err
-      res.json({ token, payload })
+    const payload = {
+      user: {
+        _id: user._id,
+        username: user.username,
+        name: user.name || '',
+        email: user.email || '',
+        picture: user.picture || [],
+        role: user.role || '',
+        userAccessToken: user.userAccessToken || '',
+        pages: user.pages || [],
+      },
+      scopes,
     }
-  )
+
+    const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '1d' })
+    return res.json({ token, payload })
+  } catch (error) {
+    if (error instanceof FacebookLoginError) {
+      return res.status(error.status).json({ message: error.message })
+    }
+    console.error('Unable to create the Facebook sign-in session.')
+    return res.status(500).json({ message: 'Unable to complete Facebook sign-in.' })
+  }
 })
 
 /**
@@ -199,7 +174,7 @@ router.post('/fb-page-post', async (req, res) => {
  *               accessToken:
  *                 type: string
  *                 description: The access token for the Facebook page
- *                 example: "EAAGm0PX4ZCpsBAMZCZC4uLZAi6ZCZAaZBZCNtZAvZAmEHYxZAeZBCZB0ZAyZCBZAXzFZCFmZD"
+ *                 example: "<meta-user-access-token>"
  *     responses:
  *       200:
  *         description: The response from the Facebook API
@@ -276,5 +251,5 @@ export default router
  *         token:
  *           type: string
  *           description: user access token
- *           example: "EAAGAtKWXZCNsBO2Uh4xNdZBapFDKpbVvygaujozMw7qBuzukg4c56LzEANaQhZBIRU6KTWShdLPjzqzgbruVf3FZBrV5tqSxSzBD540U1DDZBPMdxU0ZBlEj8L1CIB5IZAhMfJZAhjGbCv690L7XdQ7A9ZCDKUYAAitLR4q3HmNZCOgJDvvgCAXqZAfAArZAORVNtSSwqAaUvI92JFWN9zAO9oAPvPte5c8ZD"
+ *           example: "<meta-user-access-token>"
  */

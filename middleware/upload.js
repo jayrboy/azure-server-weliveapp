@@ -1,8 +1,10 @@
+import { mkdir } from 'node:fs'
 import multer from 'multer'
 
+const uploadDirectory = './uploads'
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    cb(null, './uploads') // กำหนดโฟลเดอร์สำหรับเก็บไฟล์
+    mkdir(uploadDirectory, { recursive: true }, (error) => cb(error, uploadDirectory))
   },
   filename: function (req, file, cb) {
     cb(null, 'PAID-' + Date.now() + '-' + file.originalname)
